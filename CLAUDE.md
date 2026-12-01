@@ -1,7 +1,25 @@
 # NanoExecMcp
 
-极限体积挑战：零 CRT、纯 Win32、只依赖 `kernel32.dll` 的 stdio MCP 服务器，仅提供一个 `host_exec` 工具（cmd / powershell，支持工作区路径）。
-目标标准：`/NODEFAULTLIB` + 纯 kernel32 + 手写极简 JSON，二进制 4–8 KB，单文件 400–600 行。
+极限体积挑战：零 CRT、纯 Win32、只依赖 `kernel32.dll` 的 stdio MCP 服务器，提供 `host_exec`（cmd / powershell，支持工作区路径与交互会话）与 `host_session` 两个工具。
+最初目标：`/NODEFAULTLIB` + 纯 kernel32 + 手写极简 JSON，二进制 4–8 KB；功能扩展后以"每次改动不无谓膨胀"为准，改动前后对比 Release 体积。
+
+## 代码结构（`src/`）
+
+| 文件 | 职责 |
+|---|---|
+| `platform.h` | Windows 头文件；TEB/PEB/KUSER_SHARED_DATA 固定偏移与读取函数 |
+| `config.h` | 全部可调常量：超时、头尾截断、日志槽位、会话上限 |
+| `crt.cpp` | 零 CRT 补丁：`memset` / `memcpy` |
+| `buffer.h/.cpp` | `Buffer` 字节缓冲区；请求级私有堆 `currentHeap` 与进程堆 `processHeap` |
+| `json.h/.cpp` | 按需定位式 JSON 扫描、字符串解码与序列化 |
+| `text.h/.cpp` | UTF-8 ↔ UTF-16、Base64、子进程输出编码识别与规范化 |
+| `process.h/.cpp` | 启动子进程（管道 + Job）、一次性执行（头尾截断、完整日志落盘）、批处理路径 |
+| `session.h/.cpp` | 交互会话：读线程、环形缓冲、增量输出、释放 |
+| `tools.h/.cpp` | `host_exec` / `host_session` 实现与工具描述（提示词） |
+| `main.cpp` | JSON-RPC 分发、`initialize` 的 instructions、工作区、入口 `entry` |
+
+- 模块内部函数用 `static`，跨模块的才在头文件声明；全局变量用 C++17 `inline` 变量定义在头文件（必须零初始化，不能有动态初始化）。
+- 拆分为多个编译单元后**不开 LTCG**：Release 用 `/Ob0`，实测 `/GL + /LTCG` 反而大约 100 字节（且 `crt.cpp` 不能参与 `/GL`）。拆分本身不增加体积。
 
 ## 构建与测试
 
@@ -36,7 +54,7 @@ python -I tests/smoke_test.py            # 默认测 build/x64-msvc-release/Nano
 ## 零 CRT 硬约束（违反会链接失败或体积暴涨）
 
 - 不能用：STL、`new`/`delete`、异常、RTTI、浮点、带构造/析构的全局对象、函数内动态初始化的 static、大于 4 KB 的栈帧（会引入 `__chkstk`）。
-- `memset`/`memcpy` 由 `main.cpp` 顶部自行提供（`__stosb`/`__movsb`）。
+- `memset`/`memcpy` 由 `crt.cpp` 自行提供（`__stosb`/`__movsb`）。
 - 内存：`Buffer` 无析构；每条消息在一次性 `HeapCreate` 堆上处理，结束后 `HeapDestroy` 整体释放。常驻数据（输入缓冲、会话表、会话环形缓冲）放进程默认堆。
 - 不要用大的静态数组：`/ALIGN:16 /FILEALIGN:16` 下 `.bss` 零字节会原样写进文件（会话表因此改为启动时堆分配，省约 600 字节）。
 - 少量 kernel32 函数改为直接读取 TEB/PEB/KUSER_SHARED_DATA 固定偏移以省导入（见 `TEB_*`/`PEB_*`/`PARAM_*` 常量）。仅适用于 x64。

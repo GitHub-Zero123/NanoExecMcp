@@ -13,10 +13,20 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
 set(CMAKE_CXX_FLAGS "/DWIN32 /D_WINDOWS /utf-8 /GR- /EHs-c- /GS- /Zl /Zc:threadSafeInit- /Gy /GF /W4")
 set(CMAKE_CXX_FLAGS_DEBUG "/Od /Ob0 /Zi")
 # /Ob0：实测关闭内联反而更小（单文件里多数函数只调用一两次，内联省下的调用开销抵不过重复展开）。
+# 多个编译单元不开 LTCG：/Ob0 下没有跨模块内联的收益，实测 /GL + /LTCG 反而多出约 100 字节。
 set(CMAKE_CXX_FLAGS_RELEASE "/O1 /Os /Oi /Ob0 /volatileMetadata- /DNDEBUG")
 set(CMAKE_CXX_STANDARD_LIBRARIES "kernel32.lib")
 
-add_executable(NanoExecMcp src/main.cpp)
+add_executable(NanoExecMcp
+    src/main.cpp
+    src/crt.cpp
+    src/buffer.cpp
+    src/json.cpp
+    src/text.cpp
+    src/process.cpp
+    src/session.cpp
+    src/tools.cpp
+)
 target_compile_features(NanoExecMcp PRIVATE cxx_std_20)
 set_target_properties(NanoExecMcp PROPERTIES CXX_EXTENSIONS OFF)
 
