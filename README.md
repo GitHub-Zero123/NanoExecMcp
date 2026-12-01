@@ -2,27 +2,38 @@
   <img src="assets/logo.svg" alt="NanoExecMcp" width="630">
 </p>
 
-# NanoExecMcp
+<p align="center">
+  在 Windows 宿主机上执行命令的 MCP 服务器 · 11 KB · 仅依赖 <code>kernel32.dll</code>
+</p>
 
-一个 11 KB 左右的 MCP 服务器，只提供一个工具 `host_exec`，让 Agent 在 Windows 宿主机上执行 cmd 或 PowerShell 命令。
+---
 
-它不链接 C 运行时，只导入 `kernel32.dll`，源码只有一个 cpp 文件。exe 拷过去、配好路径就能用，不需要装 Node 或 Python。
+## 概述
 
-## 为什么写它
+NanoExecMcp 是一个 stdio 传输的 MCP 服务器，提供单一工具 `host_exec`，在 Windows 宿主机上执行 cmd 或 PowerShell 命令。
 
-有些 Agent（比如 Antigravity）把命令放在沙盒里执行。遇到装依赖、联网、访问工作区以外的目录这类操作就会失败，而且没有办法申请沙盒外的权限，只能卡住。装上这个 MCP 之后，Agent 可以把这些命令转到宿主机上执行。
+它适用于这样的场景：Agent 的内置终端运行在沙盒中，又无法申请沙盒外权限（例如 Antigravity）。启用后，Agent 可以把需要联网、安装依赖或访问工作区外路径的命令交由宿主机执行。
 
-另外，这也是一个体积挑战：想看看一个能实际使用的 MCP 服务器最小能做到多小。
+| 规格 | |
+|---|---|
+| 平台 | Windows x64 |
+| 体积 | 11 264 字节 |
+| 依赖 | 仅 `kernel32.dll`，无需 C 运行时、Node 或 Python |
+| 协议 | MCP（stdio，JSON-RPC 2.0）；协议版本回显客户端，缺省 `2025-06-18` |
+| 空闲内存 | 约 92 KB（私有工作集） |
 
-## 先说风险
+## 安全须知
 
-`host_exec` 以你的账户权限直接执行命令，中间没有任何确认。装上它，就等于你信任这台机器上的环境，也信任接入的 Agent 不会乱来。Agent 读到的网页、文档里可能夹带恶意指令，所以不要在放着重要凭据或生产数据的机器上长期开着它。
+- 命令以当前用户权限执行，没有逐条确认。
+- 启用本服务器即表示信任宿主环境、接入的 Agent，以及它可能执行的命令。
+- Agent 处理的网页、文档等内容可能包含提示词注入。不建议在存有敏感凭据或生产数据的环境中长期启用。
 
-## 配置
+## 快速开始
 
-只有一个启动参数：工作区路径，可以不填。命令默认在这个目录下执行，`cwd` 传相对路径时也以它为基准。路径不存在时进程会直接退出（退出码 2），这样配错了马上就能发现。
+1. 构建或获取 `NanoExecMcp.exe`（见[构建](#构建)），放到任意目录。
+2. 在客户端中注册服务器，参数填工作区路径。
 
-大多数客户端（Antigravity、Cursor、Claude Desktop 等）用的是 `mcpServers` 格式：
+**mcpServers 格式**（Antigravity、Cursor、Claude Desktop 等）
 
 ```json
 {
@@ -35,7 +46,7 @@
 }
 ```
 
-VS Code 写在 `.vscode/mcp.json` 里，可以用 `${workspaceFolder}`：
+**VS Code**（`.vscode/mcp.json`）
 
 ```json
 {
@@ -49,77 +60,116 @@ VS Code 写在 `.vscode/mcp.json` 里，可以用 `${workspaceFolder}`：
 }
 ```
 
-Claude Code：
+**Claude Code**
 
 ```powershell
 claude mcp add nano-exec -- D:\Tools\NanoExecMcp.exe D:\Projects\my-app
 ```
 
-## host_exec
+## 启动参数
+
+```text
+NanoExecMcp.exe [workspace]
+```
 
 | 参数 | 说明 |
 |---|---|
-| `command` | 必填，要执行的命令，最长 32767 字节 |
-| `shell` | `cmd`（默认）或 `powershell` |
-| `cwd` | 工作目录，相对路径以工作区为基准 |
-| `timeout` | 超时时间，单位毫秒，默认 60000 |
+| `workspace` | 可选。命令的默认工作目录，也是相对 `cwd` 的基准。路径无效时进程以退出码 2 退出。 |
 
-返回的是 stdout 和 stderr 合在一起的文本，最后一行是 `[exit code: N]`，超时则是 `[timed out, process tree killed]`。退出码不为 0 或者超时，`isError` 都是 `true`。
+## 工具参考：`host_exec`
 
-使用前最好知道这几点：
+### 输入
 
-- 多行的 cmd 命令会写成临时 `.cmd` 文件执行，所以按批处理语法来，`for` 里的变量要写成 `%%i`。单行命令仍然走 `cmd /c`。
-- PowerShell 命令以 Base64 编码传进去，不用操心引号转义。
-- 子进程的标准输入是 `NUL`，等待输入的命令只会读到 EOF，需要确认的命令记得加 `-y` 之类的参数。
-- 命令结束时，它启动的后台进程会一起被结束，所以没法用来常驻运行开发服务器。
-- `cmd.exe` 和 `powershell.exe` 都用 System32 下的绝对路径启动，工作区里放一个同名的 exe 也不会被执行到。
+| 参数 | 类型 | 必填 | 默认值 | 说明 |
+|---|---|---|---|---|
+| `command` | string | 是 | — | 要执行的命令，最长 32 767 字节 |
+| `shell` | `"cmd"` \| `"powershell"` | 否 | `cmd` | 解释器 |
+| `cwd` | string | 否 | 工作区 | 工作目录，可为相对路径 |
+| `timeout` | integer | 否 | `60000` | 超时（毫秒），超时后结束整个进程树 |
 
-## 输出太长怎么办
+### 输出
 
-输出只保留开头 8 KB 和结尾 16 KB。中间省略的部分连同完整输出会写进 `%TEMP%` 下的日志文件，路径就在省略提示里：
+stdout 与 stderr 合并为一段文本，末尾附状态行：
+
+| 状态行 | `isError` |
+|---|---|
+| `[exit code: 0]` | `false` |
+| `[exit code: N]`（N ≠ 0） | `true` |
+| `[timed out, process tree killed]` | `true` |
+| `Failed to start process, Win32 error N` | `true` |
+
+### 执行行为
+
+| 项目 | 行为 |
+|---|---|
+| 单行 cmd | `cmd /d /s /c "chcp 65001>nul&<command>"`，命令原样传入，无需转义 |
+| 多行 cmd | 写入临时 `.cmd` 按批处理语义执行（`for` 变量写作 `%%i`），执行后删除 |
+| PowerShell | Windows PowerShell 5.1，`-NoProfile -NonInteractive -ExecutionPolicy Bypass`，命令以 Base64 传入 |
+| 标准输入 | 重定向到 `NUL`，需要确认的命令应带 `-y` 等参数 |
+| 子进程 | 命令结束或超时后，其启动的所有子孙进程一并结束 |
+| 解释器路径 | 固定为 `%SystemRoot%\System32` 下的绝对路径，不受工作区同名文件影响 |
+
+### 输出截断
+
+为避免长输出占满模型上下文，返回内容只保留首尾，完整输出写入日志供后续检索。
+
+| 项目 | 值 |
+|---|---|
+| 返回内容 | 开头 8 KiB + 结尾 16 KiB，中间插入省略标注 |
+| 完整日志 | 仅在发生截断时写入 `%TEMP%\NanoExecMcp-{a..p}.log`，路径附在省略标注中 |
+| 日志轮换 | 全局 16 个槽位，覆盖最久未写入的槽位，跨会话不累积 |
+| 单个日志上限 | 16 MiB（总占用不超过 256 MiB） |
+
+省略标注示例：
 
 ```text
 [... 1204311 bytes omitted. Full log: C:\Users\me\AppData\Local\Temp\NanoExecMcp-c.log (search it with findstr /n or Select-String) ...]
 ```
 
-截断只能由工具来做：Agent 事先不知道输出会有多大，截掉的内容也找不回来。各家 Agent 对过长结果的处理也不统一，很多只保留开头，可编译错误往往出现在末尾。至于在日志里搜索，`findstr` 和 `Select-String` 已经够用，所以工具里没有再加 grep 或分页参数，只在工具描述里提示 Agent 这样做。
+工具描述会引导 Agent 用 `findstr`、`Select-String` 检索日志，而不是重新执行命令。
 
-日志一共只有 16 个文件（`NanoExecMcp-a.log` 到 `NanoExecMcp-p.log`），所有会话共用，每次覆盖最久没写过的那个，单个最大 16 MiB。所以磁盘占用最多 256 MiB，开多少次会话都不会变多。输出没超长时不写文件。
+### 编码
 
-## 中文乱码
+| 环节 | 处理 |
+|---|---|
+| 协议 | UTF-8，完整支持 `\uXXXX` 转义与代理对 |
+| 系统调用 | 统一使用 Unicode（`W`）API |
+| cmd 输出 | 执行前切换到代码页 65001（UTF-8） |
+| PowerShell 输出 | `[Console]::OutputEncoding` 设为 UTF-8（无 BOM） |
+| 非 UTF-8 输出 | 按系统 ANSI 代码页（如 GBK）重新解码 |
+| 换行 | CRLF 统一为 LF |
 
-cmd 会先执行 `chcp 65001`，PowerShell 会把输出编码设成 UTF-8，这样大部分程序都会输出 UTF-8。个别程序不认这个设置，照样输出 GBK，这时输出不是合法的 UTF-8，就整体按系统代码页重新解码。输出里的 CRLF 会统一换成 LF。
+## 构建
 
-## 体积和内存
-
-Release 版是 11264 字节。空闲时，任务管理器里显示的内存在 92 KB 左右。作为对照，一个只调用 `ReadFile`、其他什么都不做的零 CRT 程序是 264 KB。能比这个空程序还低，是因为每次等待输入前都会裁剪工作集，把暂时用不到的内存还给系统。
-
-体积主要是这样压下来的：
-
-- 不链接 CRT，`memset` 和 `memcpy` 自己实现；
-- 不完整解析 JSON，用到哪个字段就按 key 去原文里找；
-- 链接时把节对齐改成 16 字节，换成 64 字节的 DOS 头，并合并只读节；
-- `GetStdHandle`、`GetCommandLineW`、`GetLastError` 这类函数不导入，直接读 TEB/PEB 里对应的字段，每少一个导入大约省 40 字节；
-- 每个请求用一个临时堆，处理完整个销毁，代码里不需要写释放逻辑。
-
-## 构建与测试
-
-需要 MSVC（VS 2022 或更新）、CMake 3.24+ 和 Ninja。在 x64 开发者命令行里执行：
+依赖：MSVC（Visual Studio 2022 及以上）、CMake 3.24+、Ninja。在 x64 开发者命令行中执行：
 
 ```powershell
 cmake --preset x64-msvc-release
 cmake --build --preset x64-msvc-release
 ```
 
-测试脚本以 stdio 方式驱动 exe，共 52 项检查：
+产物位于 `build/x64-msvc-release/NanoExecMcp.exe`。另提供 `x64-msvc-debug` 预设（含 PDB）。
+
+## 测试
 
 ```powershell
-python -I tests/smoke_test.py
+python -I tests/smoke_test.py [exe 路径]
 ```
 
-## 限制
+端到端测试共 52 项，覆盖协议握手、编码、工作目录、超时与进程树、输出截断与日志轮换、畸形输入和消息分帧。
 
-- 只支持 x64，因为代码里写死了 TEB/PEB 字段的偏移。
-- PowerShell 只支持 Windows PowerShell 5.1，不支持 pwsh。
-- 少数直接输出 UTF-16 的老工具（比如 `wmic`），输出里会夹带 NUL 字符。
-- 执行多行 cmd 命令时如果服务器被强行结束，`%TEMP%` 里可能残留一个几百字节的 `.cmd` 文件。
+## 实现要点
+
+- 不链接 CRT（`/NODEFAULTLIB`），自定义入口，自行实现 `memset` / `memcpy`。
+- JSON 按需定位字段，不构建 DOM。
+- 标准句柄、命令行、错误码等从 TEB / PEB 读取，以减少导入项。
+- 链接参数：16 字节节对齐、最小 DOS 头、合并只读节、移除 Rich 头与调试目录。
+- 每个请求使用独立私有堆，处理完毕整体释放；等待输入前裁剪工作集。
+
+## 已知限制
+
+- 仅支持 x64。
+- 不支持 PowerShell 7（`pwsh`）。
+- 不能用于启动常驻进程，命令结束后后台进程会被结束。
+- 直接输出 UTF-16 的程序（如 `wmic`）输出中会含 NUL 字符。
+- 执行多行 cmd 时若服务器被强制终止，`%TEMP%` 中可能残留临时 `.cmd` 文件。
