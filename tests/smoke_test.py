@@ -3,7 +3,9 @@
 用法: python -I tests/smoke_test.py [exe 路径]（默认 build/x64-msvc-release/NanoExecMcp.exe）
 """
 
+import glob
 import json
+import re
 import os
 import subprocess
 import sys
@@ -49,7 +51,7 @@ class Client:
         return reply
 
     def exec(self, waitSeconds=30, **arguments):
-        reply = self.request("tools/call", {"name": "exec", "arguments": arguments}, waitSeconds)
+        reply = self.request("tools/call", {"name": "host_exec", "arguments": arguments}, waitSeconds)
         result = reply["result"]
         return result["content"][0]["text"], result["isError"]
 
@@ -80,6 +82,7 @@ def main():
     reply = client.request("initialize", {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}})
     check("initialize echoes protocol", reply["result"]["protocolVersion"] == "2025-11-25", reply)
     check("initialize tools capability", "tools" in reply["result"]["capabilities"], reply)
+    check("initialize instructions", "host_exec" in reply["result"].get("instructions", ""), reply)
     reply = client.request("initialize", {})
     check("initialize default protocol", reply["result"]["protocolVersion"] == "2025-06-18", reply)
 
@@ -90,7 +93,7 @@ def main():
     check("ping", client.request("ping")["result"] == {})
 
     tools = client.request("tools/list")["result"]["tools"]
-    check("tools/list single exec", len(tools) == 1 and tools[0]["name"] == "exec", tools)
+    check("tools/list single host_exec", len(tools) == 1 and tools[0]["name"] == "host_exec", tools)
 
     text, isError = client.exec(command="echo 你好世界 & echo %CD%")
     check("cmd utf-8 output", "你好世界" in text and not isError, text)
@@ -135,8 +138,41 @@ def main():
     text, isError = client.exec(command="echo x", cwd="does-not-exist")
     check("bad cwd reports error", "error 267" in text and isError, text)
 
-    text, isError = client.exec(command="'x' * 1500000", shell="powershell")
-    check("output truncated", "[output truncated]" in text and len(text) < (1 << 20) + 200, len(text))
+    # 上下文保护：头尾保留 + 完整日志落盘
+    def logPathOf(text):
+        match = re.search(r"Full log: (.+?\.log) \(", text)
+        return match.group(1) if match else None
+
+    text, _ = client.exec(command="1..30000 | % { \"line $_\" }", shell="powershell")
+    logPath = logPathOf(text)
+    check("long output trimmed to head+tail", "bytes omitted" in text and len(text.encode()) < 26000, len(text))
+    check("head and tail kept", text.startswith("line 1\n") and "line 30000\n" in text, text[:40])
+    check("full log saved", logPath and os.path.exists(logPath), logPath)
+    with open(logPath, encoding="utf-8") as f:
+        lines = f.read().split()
+    check("full log complete", lines[::2] == ["line"] * 30000 and lines[-1] == "30000", len(lines))
+
+    text, _ = client.exec(command="'x' * 1500000", shell="powershell")
+    check("single huge line trimmed", "bytes omitted" in text and len(text) < 26000, len(text))
+
+    text, _ = client.exec(command="1..2000 | % { \"row $_\" }", shell="powershell")
+    check("medium output kept whole", "omitted" not in text and text.split()[1::2][:2000] == [str(i) for i in range(1, 2001)], text[-80:])
+
+    text, _ = client.exec(command="chcp 936>nul & for /l %i in (1,1,6000) do @echo 中文行%i")
+    gbkLog = logPathOf(text)
+    check("ANSI output trimmed + decoded", "中文行1\n" in text and "中文行6000\n" in text and "bytes omitted" in text, text[:60])
+    check("log path intact after ANSI decode", gbkLog and os.path.exists(gbkLog), gbkLog)
+
+    text, _ = client.exec(command="echo small")
+    check("small output writes no log", "Full log" not in text, text)
+
+    # 落盘不泄漏：反复截断只会在 16 个固定槽位间 LRU 复用，文件名不含进程号，跨会话也不会累积
+    paths = set()
+    for _ in range(18):
+        text, _ = client.exec(command="for /l %i in (1,1,3000) do @echo 0123456789abcdef")
+        paths.add(logPathOf(text))
+    slotLogs = glob.glob(os.path.join(tempfile.gettempdir(), "NanoExecMcp-?.log"))
+    check("log files bounded to 16 slots", None not in paths and len(paths) == 16 and len(slotLogs) <= 16, (len(paths), len(slotLogs)))
 
     text, isError = client.exec(command="chcp 936>nul & echo 中文GBK")
     check("non-utf8 output falls back to ANSI", "中文GBK" in text, text)
@@ -145,11 +181,11 @@ def main():
     check("missing command", isError and "command" in text, text)
 
     # cmd 的 echo 自身无法输出 BMP 外字符，代理对解码用 PowerShell 验证
-    client.send('{"jsonrpc":"2.0","id":"str-id","method":"tools/call","params":{"name":"exec","arguments":{"shell":"powershell","command":"Write-Output \'\\u4f60\\ud83d\\ude00\\t\\"q\\"\'"}}}\r\n'.encode())
+    client.send('{"jsonrpc":"2.0","id":"str-id","method":"tools/call","params":{"name":"host_exec","arguments":{"shell":"powershell","command":"Write-Output \'\\u4f60\\ud83d\\ude00\\t\\"q\\"\'"}}}\r\n'.encode())
     reply = client.recv()
     check("string id + unicode escapes", reply["id"] == "str-id" and "你😀\t\"q\"" in reply["result"]["content"][0]["text"], reply)
 
-    reply = client.request("tools/call", {"name": "nope", "arguments": {}})
+    reply = client.request("tools/call", {"name": "exec", "arguments": {}})
     check("unknown tool", reply["error"]["code"] == -32602, reply)
 
     reply = client.request("resources/list")

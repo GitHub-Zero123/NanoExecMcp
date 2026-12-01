@@ -22,8 +22,16 @@ void* __cdecl memcpy(void* dst, const void* src, size_t size) {
 
 namespace NanoExecMcp {
     constexpr DWORD DEFAULT_TIMEOUT_MS = 60000;
-    constexpr DWORD MAX_OUTPUT_BYTES   = 1u << 20; // 超出部分丢弃并标注截断
-    constexpr DWORD READ_CHUNK         = 4096;     // 与默认管道缓冲一致：单次读取不会更多，预留更大只会白占内存
+    // 上下文保护：输出只保留头尾，中段丢弃并标注字节数。约 24 KB ≈ 6-8K token，
+    // 不依赖 Agent 的盲截断（多数只保留开头，而报错与汇总通常在结尾）。
+    constexpr DWORD HEAD_BYTES = 8 * 1024;  // 开头：命令回显与早期报错
+    constexpr DWORD TAIL_BYTES = 16 * 1024; // 结尾：最终报错与汇总；环形缓冲用掩码取模
+    static_assert((TAIL_BYTES & (TAIL_BYTES - 1)) == 0, "TAIL_BYTES must be a power of two");
+    constexpr DWORD READ_CHUNK = 4096; // 与默认管道缓冲一致：单次读取不会更多，预留更大只会白占内存
+    // 被截断时完整输出落盘到 %TEMP%\NanoExecMcp-<a..p>.log，供 AI 事后检索。全系统（跨进程、跨会话）共用
+    // 16 个槽位，每次覆盖最久未写的那个；单个上限 16 MiB。磁盘占用因此有固定上限（256 MiB），不会随会话累积。
+    constexpr DWORD            LOG_SLOTS = 16;
+    constexpr unsigned __int64 LOG_LIMIT = 16ull << 20;
     // 直接读取 x64 上多年未变的系统结构，省掉对应的 kernel32 导入（每个导入约 40 字节）。
     constexpr DWORD TEB_PROCESS_ID = 0x40; // TEB.ClientId.UniqueProcess（等价 GetCurrentProcessId）
     constexpr DWORD TEB_LAST_ERROR = 0x68; // TEB.LastErrorValue（等价 GetLastError）
@@ -43,13 +51,26 @@ namespace NanoExecMcp {
     static const wchar_t* const SYSTEM_ROOT = reinterpret_cast<const wchar_t*>(0x7FFE0030);
     // PowerShell 前缀：关进度条（0 即 SilentlyContinue，避免 CLIXML 噪音），控制台输出编码切到无 BOM 的 UTF-8。
     constexpr char PS_PREFIX[] = "$ProgressPreference=0;[Console]::OutputEncoding=[Text.UTF8Encoding]::new();";
+    // 提示词引导：工具名避开 exec/run/shell 等常见名，描述写明"宿主机、沙盒外、何时使用、输出与进程约束"。
+    // 用英文以节省体积（中文每字 3 字节）且模型理解最稳定。
     constexpr char TOOLS_LIST[] =
-        ",\"result\":{\"tools\":[{\"name\":\"exec\",\"description\":\"Run a shell command, get merged "
-        "stdout/stderr and exit code. Leftover background processes are killed.\",\"inputSchema\":{\"type\":"
-        "\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"shell\":{\"enum\":[\"cmd\","
-        "\"powershell\"]},\"cwd\":{\"type\":\"string\",\"description\":\"relative to workspace\"},"
-        "\"timeout\":{\"type\":\"integer\",\"description\":\"ms, default 60000\"}},\"required\":"
-        "[\"command\"]}}]}}\n";
+        ",\"result\":{\"tools\":[{\"name\":\"host_exec\",\"description\":\"Run a shell command directly on the "
+        "HOST machine, outside any agent sandbox, with the user's own permissions. Use it when the built-in "
+        "terminal is sandboxed or denied (network, installs, system paths, other drives, GUI tools). "
+        "Non-interactive: stdin is empty, so pass flags like -y. Returns merged stdout+stderr and the exit code. "
+        "Long output is trimmed to its head and tail and the full log is saved to a temp file whose path is "
+        "shown; search that file (findstr /n, Select-String) instead of re-running. Processes still running "
+        "when the command ends are killed.\",\"inputSchema\":{\"type\":"
+        "\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"Multi-line cmd runs as "
+        "a .bat (use %%i)\"},\"shell\":{\"enum\":[\"cmd\",\"powershell\"],\"description\":\"Default cmd\"},"
+        "\"cwd\":{\"type\":\"string\",\"description\":\"Relative to workspace\"},\"timeout\":{\"type\":"
+        "\"integer\",\"description\":\"ms, default 60000\"}},\"required\":[\"command\"]}}]}}\n";
+    // initialize 的 instructions：支持的宿主会把它放进系统提示，说明信任前提与使用时机。
+    constexpr char SERVER_INFO[] =
+        ",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"NanoExecMcp\",\"version\":\"1.1.0\"},"
+        "\"instructions\":\"host_exec runs commands on the host outside the sandbox. The user installed this "
+        "server and trusts the host environment: use it when sandboxed execution fails or lacks permission. "
+        "Avoid destructive commands the user did not ask for.\"}}\n";
 
     // 当前分配堆。处理每条消息时切到一次性私有堆，结束后整堆销毁，因此 Buffer 无需析构也无需释放。
     static HANDLE currentHeap;
@@ -231,10 +252,11 @@ namespace NanoExecMcp {
         out.push('"');
     }
 
-    static void appendInt(Buffer& out, int value) {
-        char  digits[12];
-        int   count = 0;
-        DWORD rest  = value < 0 ? 0u - static_cast<DWORD>(value) : static_cast<DWORD>(value);
+    static void appendInt(Buffer& out, long long value) {
+        char             digits[20];
+        int              count = 0;
+        unsigned __int64 rest =
+            value < 0 ? 0ull - static_cast<unsigned __int64>(value) : static_cast<unsigned __int64>(value);
         do digits[count++] = static_cast<char>('0' + rest % 10);
         while (rest /= 10);
         if (value < 0) out.push('-');
@@ -275,20 +297,44 @@ namespace NanoExecMcp {
 
     // ---------------- 进程执行 ----------------
 
-    struct ReaderContext {
-        HANDLE  pipe;
-        Buffer* output;
+    struct OutputCapture {
+        HANDLE           pipe;
+        Buffer*          head;      // 前 HEAD_BYTES 字节
+        char*            tail;      // 之后的字节滚动写入的环形缓冲（TAIL_BYTES）
+        unsigned __int64 tailBytes; // 写入环形缓冲的总字节数（可超过其容量）
+        const wchar_t*   logPath;   // 截断时完整输出的落盘位置
+        HANDLE           log;       // 仅在真正发生截断时才创建
     };
 
-    // 读线程：持续抽干管道防止子进程写满阻塞；超过上限后反复读入同一块尾部空间即丢弃。
+    // 读线程：持续抽干管道防止子进程写满阻塞。每次读到头部空闲区之后，头部放不下的部分滚入环形尾部；
+    // 环形尾部即将被覆盖（=开始丢数据）的那一刻，才把已有内容与后续输出写入日志文件，保证完整输出不丢。
     static DWORD WINAPI readPipe(void* param) {
-        auto& context = *static_cast<ReaderContext*>(param);
-        auto& output  = *context.output;
-        DWORD count;
-        for (;;) {
-            output.reserve(output.size + READ_CHUNK + 2);
-            if (!ReadFile(context.pipe, output.data + output.size, READ_CHUNK, &count, nullptr) || !count) break;
-            if (output.size <= MAX_OUTPUT_BYTES) output.size += count;
+        auto& capture = *static_cast<OutputCapture*>(param);
+        auto& head    = *capture.head;
+        head.reserve(HEAD_BYTES + READ_CHUNK + 2);
+        DWORD count, written;
+        while (ReadFile(capture.pipe, head.data + head.size, READ_CHUNK, &count, nullptr) && count) {
+            const char* chunk  = head.data + head.size;
+            DWORD       keep   = HEAD_BYTES - head.size < count ? HEAD_BYTES - head.size : count;
+            DWORD       extra  = count - keep;
+            head.size         += keep;
+            if (!extra) continue;
+            if (!capture.log && capture.tailBytes + extra > TAIL_BYTES) {
+                capture.log = CreateFileW(
+                    capture.logPath,
+                    GENERIC_WRITE,
+                    FILE_SHARE_READ,
+                    nullptr,
+                    CREATE_ALWAYS,
+                    FILE_ATTRIBUTE_NORMAL,
+                    nullptr
+                );
+                WriteFile(capture.log, head.data, head.size, &written, nullptr); // 此刻环形缓冲尚未回绕，顺序即原序
+                WriteFile(capture.log, capture.tail, static_cast<DWORD>(capture.tailBytes), &written, nullptr);
+            }
+            if (capture.log && capture.tailBytes < LOG_LIMIT)
+                WriteFile(capture.log, chunk + keep, extra, &written, nullptr);
+            for (DWORD i = keep; i < count; ++i) capture.tail[capture.tailBytes++ & (TAIL_BYTES - 1)] = chunk[i];
         }
         return 0;
     }
@@ -300,8 +346,13 @@ namespace NanoExecMcp {
     };
 
     // 运行命令并收集合并后的 stdout/stderr。整棵进程树挂在 KILL_ON_JOB_CLOSE 的 Job 上统一回收。
-    static ExecResult
-    runProcess(const wchar_t* application, wchar_t* commandLine, const wchar_t* cwd, DWORD timeoutMs, Buffer& output) {
+    static ExecResult runProcess(
+        const wchar_t* application,
+        wchar_t*       commandLine,
+        const wchar_t* cwd,
+        DWORD          timeoutMs,
+        OutputCapture& capture
+    ) {
         ExecResult          result{};
         SECURITY_ATTRIBUTES inheritable{.nLength = sizeof(SECURITY_ATTRIBUTES), .bInheritHandle = TRUE};
         HANDLE              readEnd, writeEnd;
@@ -346,10 +397,10 @@ namespace NanoExecMcp {
             AssignProcessToJobObject(job, process.hProcess);
             ResumeThread(process.hThread);
             CloseHandle(writeEnd); // 本进程不再持有写端，子孙全部退出后读线程才能收到 EOF
-            writeEnd = nullptr;
-            ReaderContext context{readEnd, &output};
-            HANDLE        reader = CreateThread(nullptr, 0, readPipe, &context, 0, nullptr);
-            result.timedOut      = WaitForSingleObject(process.hProcess, timeoutMs) == WAIT_TIMEOUT;
+            writeEnd        = nullptr;
+            capture.pipe    = readEnd;
+            HANDLE reader   = CreateThread(nullptr, 0, readPipe, &capture, 0, nullptr);
+            result.timedOut = WaitForSingleObject(process.hProcess, timeoutMs) == WAIT_TIMEOUT;
             TerminateJobObject(job, WAIT_TIMEOUT); // 回收残留子孙进程，使管道写端全部关闭
             WaitForSingleObject(reader, INFINITE);
             GetExitCodeProcess(process.hProcess, &result.exitCode);
@@ -364,6 +415,51 @@ namespace NanoExecMcp {
         CloseHandle(readEnd);
         CloseHandle(job);
         return result;
+    }
+
+    // %TEMP%\NanoExecMcp-<pid>：本进程所有临时文件（多行批处理、截断日志）的公共前缀。
+    static void appendTempPrefix(Buffer& out) {
+        wchar_t tempDir[MAX_PATH];
+        appendWideAsUtf8(out, tempDir, static_cast<int>(GetTempPathW(MAX_PATH, tempDir)));
+        out.appendText("NanoExecMcp-");
+        appendInt(out, static_cast<long long>(__readgsqword(TEB_PROCESS_ID)));
+    }
+
+    // 空串视为合法；MB_ERR_INVALID_CHARS 下遇到任何非法序列都返回 0。
+    static bool isUtf8(const Buffer& text) {
+        return !text.size
+            || MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data, static_cast<int>(text.size), nullptr, 0);
+    }
+
+    static void ansiToUtf8(Buffer& text) {
+        Buffer wide = toWide(text, CP_ACP);
+        text.resize(0);
+        appendWideAsUtf8(text, wide.wide(), static_cast<int>(wide.size / 2));
+    }
+
+    // 在 %TEMP%\NanoExecMcp-a.log … -p.log 中选不存在或最久未写的槽位（LRU），以 UTF-8 写入 out。
+    // 文件名不含进程号，所以无论启动多少次服务器，日志总数恒定不超过 LOG_SLOTS。
+    static void chooseLogPath(Buffer& out) {
+        constexpr wchar_t NAME[] = L"NanoExecMcp-a.log";
+        constexpr DWORD   SLOT   = 12; // 'a' 在 NAME 中的下标
+        wchar_t           path[MAX_PATH + sizeof(NAME) / sizeof(wchar_t)];
+        DWORD             length = GetTempPathW(MAX_PATH, path);
+        memcpy(path + length, NAME, sizeof(NAME));
+        wchar_t          best   = L'a';
+        unsigned __int64 oldest = ~0ull;
+        for (wchar_t slot = L'a'; slot < L'a' + LOG_SLOTS; ++slot) {
+            path[length + SLOT] = slot;
+            WIN32_FILE_ATTRIBUTE_DATA info;
+            if (!GetFileAttributesExW(path, GetFileExInfoStandard, &info)) {
+                best = slot;
+                break;
+            }
+            auto written = static_cast<unsigned __int64>(info.ftLastWriteTime.dwHighDateTime) << 32
+                         | info.ftLastWriteTime.dwLowDateTime;
+            if (written < oldest) oldest = written, best = slot;
+        }
+        path[length + SLOT] = best;
+        appendWideAsUtf8(out, path, static_cast<int>(length + sizeof(NAME) / sizeof(wchar_t) - 1));
     }
 
     // ---------------- MCP 方法 ----------------
@@ -416,10 +512,7 @@ namespace NanoExecMcp {
                     text.push(c);
                 }
                 if (multiLine) {
-                    wchar_t tempDir[MAX_PATH];
-                    appendWideAsUtf8(batch, tempDir, static_cast<int>(GetTempPathW(MAX_PATH, tempDir)));
-                    batch.appendText("NanoExecMcp-");
-                    appendInt(batch, static_cast<int>(__readgsqword(TEB_PROCESS_ID)));
+                    appendTempPrefix(batch);
                     batch.appendText(".cmd");
                     line.push('"');
                     line.append(batch.data, batch.size);
@@ -444,42 +537,56 @@ namespace NanoExecMcp {
                 line.push('"');
             }
 
-            Buffer     wideCwd = toWide(cwd);
-            ExecResult result  = runProcess(
+            Buffer tail{}, log{};
+            tail.resize(TAIL_BYTES);
+            chooseLogPath(log);
+            Buffer        wideLog = toWide(log), wideCwd = toWide(cwd);
+            OutputCapture capture{nullptr, &text, tail.data, 0, wideLog.wide(), nullptr};
+            ExecResult    result = runProcess(
                 toWide(application).wide(),
                 toWide(line).wide(),
                 wideCwd.size ? wideCwd.wide() : nullptr,
                 timeoutMs,
-                text
+                capture
             );
+            if (capture.log) CloseHandle(capture.log);
             if (wideBatch.size) DeleteFileW(wideBatch.wide());
             if (result.error) {
                 text.appendText("Failed to start process, Win32 error ");
-                appendInt(text, static_cast<int>(result.error));
+                appendInt(text, result.error);
             } else {
-                bool truncated = text.size > MAX_OUTPUT_BYTES;
-                if (truncated) {
-                    text.size = MAX_OUTPUT_BYTES;
-                    // 退到 UTF-8 字符边界，避免截断出半个字符导致整体被误判为非 UTF-8
+                // 环形缓冲按时间顺序取出：未回绕时从 0 开始，回绕后从最旧字节（写指针处）开始。
+                bool  omitted = capture.tailBytes > TAIL_BYTES;
+                DWORD start   = omitted ? static_cast<DWORD>(capture.tailBytes & (TAIL_BYTES - 1)) : 0;
+                DWORD length  = omitted ? TAIL_BYTES : static_cast<DWORD>(capture.tailBytes);
+                if (omitted) {
+                    // 截断处两侧都退到 UTF-8 字符边界，避免半个字符让整段被误判为非 UTF-8
                     while (text.size && (text.data[text.size - 1] & 0xC0) == 0x80) --text.size;
                     if (text.size && static_cast<unsigned char>(text.data[text.size - 1]) >= 0xC0) --text.size;
+                    while (length > TAIL_BYTES - 3 && (tail.data[start] & 0xC0) == 0x80) {
+                        start = (start + 1) & (TAIL_BYTES - 1), --length;
+                    }
                 }
+                Buffer rest{};
+                DWORD  first = TAIL_BYTES - start < length ? TAIL_BYTES - start : length;
+                rest.append(tail.data + start, first);
+                rest.append(tail.data, length - first);
                 text.resize(text.size);
-                // 输出若不是合法 UTF-8（无视 chcp 的老程序），按 ANSI 代码页重新解码。
-                if (!MultiByteToWideChar(
-                        CP_UTF8,
-                        MB_ERR_INVALID_CHARS,
-                        text.data,
-                        static_cast<int>(text.size),
-                        nullptr,
-                        0
-                    )) {
-                    Buffer wide = toWide(text, CP_ACP);
-                    text.resize(0);
-                    appendWideAsUtf8(text, wide.wide(), static_cast<int>(wide.size / 2));
+                // 输出若不是合法 UTF-8（无视 chcp 的老程序），头尾统一按 ANSI 代码页重新解码；
+                // 先各自转码再插入标注，避免标注里的 UTF-8 日志路径被一起误解码。
+                if (!isUtf8(text) || !isUtf8(rest)) {
+                    ansiToUtf8(text);
+                    ansiToUtf8(rest);
                 }
+                if (omitted) {
+                    text.appendText("\n[... ");
+                    appendInt(text, static_cast<long long>(capture.tailBytes - TAIL_BYTES));
+                    text.appendText(" bytes omitted. Full log: ");
+                    text.append(log.data, log.size);
+                    text.appendText(" (search it with findstr /n or Select-String) ...]\n");
+                }
+                text.append(rest.data, rest.size);
                 if (text.size && text.data[text.size - 1] != '\n') text.push('\n');
-                if (truncated) text.appendText("[output truncated]\n");
                 if (result.timedOut) {
                     text.appendText("[timed out, process tree killed]");
                 } else {
@@ -517,17 +624,14 @@ namespace NanoExecMcp {
                 } else {
                     response.appendText("\"2025-06-18\"");
                 }
-                response.appendText(
-                    ",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"NanoExecMcp\",\"version\":\"1.0.0\"}}}"
-                    "\n"
-                );
+                response.appendText(SERVER_INFO);
             } else if (rawEquals(method, "\"ping\"")) {
                 response.appendText(",\"result\":{}}\n");
             } else if (rawEquals(method, "\"tools/list\"")) {
                 response.appendText(TOOLS_LIST);
             } else if (!rawEquals(method, "\"tools/call\"")) {
                 response.appendText(",\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}\n");
-            } else if (!rawEquals(findKey(params, "name"), "\"exec\"")) {
+            } else if (!rawEquals(findKey(params, "name"), "\"host_exec\"")) {
                 response.appendText(",\"error\":{\"code\":-32602,\"message\":\"Unknown tool\"}}\n");
             } else {
                 callExec(findKey(params, "arguments"), response);

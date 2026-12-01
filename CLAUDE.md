@@ -1,6 +1,6 @@
 # NanoExecMcp
 
-极限体积挑战：零 CRT、纯 Win32、只依赖 `kernel32.dll` 的 stdio MCP 服务器，仅提供一个 `exec` 工具（cmd / powershell，支持工作区路径）。
+极限体积挑战：零 CRT、纯 Win32、只依赖 `kernel32.dll` 的 stdio MCP 服务器，仅提供一个 `host_exec` 工具（cmd / powershell，支持工作区路径）。
 目标标准：`/NODEFAULTLIB` + 纯 kernel32 + 手写极简 JSON，二进制 4–8 KB，单文件 400–600 行。
 
 ## 构建与测试
@@ -14,7 +14,7 @@ python -I tests/smoke_test.py            # 默认测 build/x64-msvc-release/Nano
 
 - `x64-msvc-release` 是体积基准；`x64-msvc-debug` 带 PDB 便于调试，同样零 CRT。
 - `x64-clang-*` 预设保留与参考项目一致，本机未安装 clang-cl，未验证。
-- 每次改动后必须跑冒烟测试（42 项），并记录 Release 体积变化。
+- 每次改动后必须跑冒烟测试（52 项），并记录 Release 体积变化。
 
 ## 运行方式
 
@@ -22,7 +22,13 @@ python -I tests/smoke_test.py            # 默认测 build/x64-msvc-release/Nano
 { "command": "NanoExecMcp.exe", "args": ["D:\\path\\to\\workspace"] }
 ```
 
-`args[0]` 为工作区（可选，无效则退出码 2）；`exec` 参数：`command`（必填）、`shell`（`cmd`|`powershell`）、`cwd`（相对工作区）、`timeout`（毫秒，默认 60000）。
+`args[0]` 为工作区（可选，无效则退出码 2）；`host_exec` 参数：`command`（必填）、`shell`（`cmd`|`powershell`）、`cwd`（相对工作区）、`timeout`（毫秒，默认 60000）。
+
+## AI 使用面设计（改动前先读）
+
+- 工具名 `host_exec` 刻意避开 exec/run/shell 等常见名；工具描述与 `initialize.instructions` 就是提示词，改动要评估对模型行为的影响。提示词用英文（省体积、模型理解稳定）。
+- 上下文管理分工：tool 负责“AI 做不到或事后无法挽回”的部分（头 8 KB + 尾 16 KB、截断时完整输出落盘到 `%TEMP%`，全局 16 个 LRU 槽位、文件名不含进程号，磁盘占用有固定上限）；检索与审查通过提示词引导 AI 用 findstr / Select-String，不在 tool 里重造 grep 或分页参数。
+- `TAIL_BYTES` 必须是 2 的幂（环形缓冲用掩码取模，已加 static_assert）。
 
 ## 零 CRT 硬约束（违反会链接失败或体积暴涨）
 
