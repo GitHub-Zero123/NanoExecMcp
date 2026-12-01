@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  在 Windows 宿主机上执行命令的 MCP 服务器 · 11 KB · 仅依赖 <code>kernel32.dll</code>
+  在 Windows 宿主机上执行命令的 MCP 服务器 · 零 CRT · 仅依赖 <code>kernel32.dll</code>
 </p>
 
 ---
@@ -32,7 +32,6 @@ NanoExecMcp 是一个 stdio 传输的 MCP 服务器，在用户当前可见的�
 | 规格 | |
 |---|---|
 | 平台 | Windows x64 |
-| 体积 | 16 256 字节 |
 | 依赖 | 仅 `kernel32.dll`，无需 C 运行时、Node 或 Python |
 | 协议 | MCP（stdio，JSON-RPC 2.0）；协议版本回显客户端，缺省 `2025-06-18` |
 | 空闲内存 | 约 92 KB（私有工作集） |

@@ -28,6 +28,6 @@
     <tspan fill="#e6ecff">Nano</tspan><tspan fill="url(#accent)">Exec</tspan><tspan fill="#8f9bc4" font-weight="600">Mcp</tspan>
   </text>
   <text x="214" y="148" font-family="'Cascadia Code',Consolas,monospace" font-size="17" fill="#9aa5cc">
-    11 KB · zero CRT · kernel32.dll only
+    zero CRT · kernel32.dll only
   </text>
 </svg>
