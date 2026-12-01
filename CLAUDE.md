@@ -1,0 +1,52 @@
+# NanoExecMcp
+
+极限体积挑战：零 CRT、纯 Win32、只依赖 `kernel32.dll` 的 stdio MCP 服务器，仅提供一个 `exec` 工具（cmd / powershell，支持工作区路径）。
+目标标准：`/NODEFAULTLIB` + 纯 kernel32 + 手写极简 JSON，二进制 4–8 KB，单文件 400–600 行。
+
+## 构建与测试
+
+CMake 预设 + C++20，Ninja 生成器（预设结构沿用 `D:\Zero123\CPP\CMAKE\MCDevTool`）。需在 VS 开发者环境（vcvars64）中执行：
+
+```powershell
+cmake --preset x64-msvc-release; cmake --build --preset x64-msvc-release
+python -I tests/smoke_test.py            # 默认测 build/x64-msvc-release/NanoExecMcp.exe，可传 exe 路径
+```
+
+- `x64-msvc-release` 是体积基准；`x64-msvc-debug` 带 PDB 便于调试，同样零 CRT。
+- `x64-clang-*` 预设保留与参考项目一致，本机未安装 clang-cl，未验证。
+- 每次改动后必须跑冒烟测试（42 项），并记录 Release 体积变化。
+
+## 运行方式
+
+```json
+{ "command": "NanoExecMcp.exe", "args": ["D:\\path\\to\\workspace"] }
+```
+
+`args[0]` 为工作区（可选，无效则退出码 2）；`exec` 参数：`command`（必填）、`shell`（`cmd`|`powershell`）、`cwd`（相对工作区）、`timeout`（毫秒，默认 60000）。
+
+## 零 CRT 硬约束（违反会链接失败或体积暴涨）
+
+- 不能用：STL、`new`/`delete`、异常、RTTI、浮点、带构造/析构的全局对象、函数内动态初始化的 static、大于 4 KB 的栈帧（会引入 `__chkstk`）。
+- `memset`/`memcpy` 由 `main.cpp` 顶部自行提供（`__stosb`/`__movsb`）。
+- 内存：`Buffer` 无析构；每条消息在一次性 `HeapCreate` 堆上处理，结束后 `HeapDestroy` 整体释放。常驻数据只有输入缓冲（进程默认堆）。
+- 少量 kernel32 函数改为直接读取 TEB/PEB/KUSER_SHARED_DATA 固定偏移以省导入（见 `TEB_*`/`PEB_*`/`PARAM_*` 常量）。仅适用于 x64。
+- 新增导入函数前先估算体积：每个导入约 40 字节。
+
+## 代码风格（总结自 MCDevTool）
+
+格式化：`.clang-format`（复制自 MCDevTool：LLVM 基础、4 空格缩进、120 列、命名空间内缩进、连续赋值/声明对齐、指针靠左）。
+
+命名：
+- 命名空间、类型（struct/class/enum）：`PascalCase`，如 `NanoExecMcp`、`Buffer`、`ExecResult`。
+- 函数、方法、局部变量、成员变量、参数：`camelCase`，如 `findKey`、`timeoutMs`、`currentHeap`。
+- 常量（`constexpr` 等）：`UPPER_SNAKE_CASE`，如 `MAX_OUTPUT_BYTES`、`READ_CHUNK`。
+- 文件内部函数用 `static`；命名空间收尾写 `} // namespace Xxx`。
+- 注释用中文，说明"为什么"而非复述代码。
+
+错误处理：
+- 尽可能少用 / 不用 `try`：靠返回值、`std::error_code` 重载、早返回处理错误（本项目零 CRT，异常已整体禁用 `/EHs-c-`）。
+
+编码与路径：
+- 统一 `/utf-8` 编译参数，源码与普通字符串字面量即 UTF-8；**不使用 `u8""` 字面量**（C++20 下其类型为 `char8_t`）。
+- 文件路径一律按 UTF-8 / UTF-16 处理，避免 ANSI 代码页：常规项目中用 `std::filesystem::path` 的 `u8string()` / `generic_u8string()` 构造与转换（参考 MCDevTool `Utils::pathToUtf8`）；本项目无 STL，对应做法是协议侧 UTF-8、调用系统只用 `W` 版 API（`toWide` / `appendWideAsUtf8`），禁止 `A` 版 API。
+- Windows 头文件前定义 `WIN32_LEAN_AND_MEAN` 与 `NOMINMAX`。
