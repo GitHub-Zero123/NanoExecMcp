@@ -55,12 +55,22 @@ class Client:
         result = reply["result"]
         return result["content"][0]["text"], result["isError"]
 
+    def session(self, waitSeconds=30, **arguments):
+        reply = self.request("tools/call", {"name": "host_session", "arguments": arguments}, waitSeconds)
+        result = reply["result"]
+        return result["content"][0]["text"], result["isError"]
+
     def expectSilence(self, seconds=0.5):
         try:
             line = self.lines.get(timeout=seconds)
         except queue.Empty:
             return
         raise AssertionError(f"unexpected output: {line!r}")
+
+
+def sessionIdOf(text):
+    match = re.search(r"\[session (\d+) running\]", text)
+    return int(match.group(1)) if match else None
 
 
 PASSED = []
@@ -93,7 +103,7 @@ def main():
     check("ping", client.request("ping")["result"] == {})
 
     tools = client.request("tools/list")["result"]["tools"]
-    check("tools/list single host_exec", len(tools) == 1 and tools[0]["name"] == "host_exec", tools)
+    check("tools/list host_exec + host_session", [t["name"] for t in tools] == ["host_exec", "host_session"], tools)
 
     text, isError = client.exec(command="echo 你好世界 & echo %CD%")
     check("cmd utf-8 output", "你好世界" in text and not isError, text)
@@ -177,8 +187,29 @@ def main():
     text, isError = client.exec(command="chcp 936>nul & echo 中文GBK")
     check("non-utf8 output falls back to ANSI", "中文GBK" in text, text)
 
+    # 编码：混合输出逐行判定（UTF-8 的 echo + 强制写 GBK 字节的 python），互不连累
+    python = f'"{sys.executable}"'
+    text, _ = client.exec(command=f"echo 中文UTF8 & {python} -c \"import sys; sys.stdout.buffer.write('中文GBK'.encode('gbk'))\"")
+    check("mixed UTF-8 + GBK lines decoded per line", text.split()[:2] == ["中文UTF8", "中文GBK"], text)
+    text, _ = client.exec(command="'中文管道' | findstr .", shell="powershell")
+    check("powershell pipes UTF-8 to native", text.startswith("中文管道"), text)
+    text, _ = client.exec(command="cmd /u /c echo 中文UTF16")
+    check("UTF-16 output detected", text.startswith("中文UTF16") and "\x00" not in text, text)
+    text, _ = client.exec(command="1..5 | % { [Console]::Out.Write(\"progress $_%`r\") }; 'done'", shell="powershell")
+    check("progress \\r overwrites collapsed", text.startswith("done\n"), text)
+
+    # cmd 经内层 cmd 执行后语义不变：单次解析（% 不二次展开、^ 与 ! 原样）、带引号的程序路径
+    text, _ = client.exec(command="set X=1&echo [%X%] bang! ^^caret")
+    check("cmd single-parse semantics", text.startswith("[%X%] bang! ^caret"), text)
+    text, _ = client.exec(command='"C:\\Windows\\System32\\where.exe" cmd')
+    check("cmd quoted program path", "cmd.exe" in text.lower(), text)
+    text, _ = client.exec(command="$env:NANO_EXEC_COMMAND", shell="powershell")
+    check("command env var not leaked", text.startswith("[exit code: 0]"), text)
+
     text, isError = client.exec(shell="cmd")
     check("missing command", isError and "command" in text, text)
+    text, isError = client.exec(command="")
+    check("empty command rejected", isError and "command" in text, text)
 
     # cmd 的 echo 自身无法输出 BMP 外字符，代理对解码用 PowerShell 验证
     client.send('{"jsonrpc":"2.0","id":"str-id","method":"tools/call","params":{"name":"host_exec","arguments":{"shell":"powershell","command":"Write-Output \'\\u4f60\\ud83d\\ude00\\t\\"q\\"\'"}}}\r\n'.encode())
@@ -220,12 +251,82 @@ def main():
     text, isError = client.exec(command="x" * 40000)
     check("oversized command rejected", isError and "too long" in text, text[:80])
 
+    # ---------------- 交互会话 ----------------
+    # 与 mcdk 相同的模式：打印菜单后在提示符处等待输入（多行 → 批处理 + set /p）
+    text, isError = client.exec(command="echo [1] 3.10.0\necho [2] 3.9.0\nset /p CHOICE=Select game version [1-2]: \necho You chose %CHOICE%", session=True)
+    sid = sessionIdOf(text)
+    check("session waits at prompt", sid and "Select game version [1-2]:" in text and not isError, text)
+    start = time.time()
+    text, isError = client.session(id=sid, input="2\n")
+    check("session input answered", "You chose 2" in text and f"[session {sid} ended, exit code: 0]" in text and not isError, text)
+    check("session returns once output settles", time.time() - start < 5, time.time() - start)
+    text, isError = client.session(id=sid)
+    check("ended session is released", isError and "Unknown session" in text, text)
+
+    text, _ = client.exec(command=f"{python} -c \"name = input('Your name: '); print('Hello', name)\"", session=True)
+    sid = sessionIdOf(text)
+    check("python input() prompt visible", sid and "Your name:" in text, text)
+    text, _ = client.session(id=sid, input="Alice\n")
+    check("python input() answered", "Hello Alice" in text and "ended, exit code: 0" in text, text)
+
+    text, _ = client.exec(command="$n = Read-Host 'Name'; \"Hi $n\"", shell="powershell", session=True)
+    sid = sessionIdOf(text)
+    text, _ = client.session(id=sid, input="Bob\n") if sid else (text, True)
+    check("powershell Read-Host answered", "Hi Bob" in text, text)
+
+    # 主进程退出后，仍持有输出管道的子孙进程（GUI 程序、后台服务）让会话保持存活，直到 kill
+    text, _ = client.exec(command="start /b ping -n 60 127.0.0.1 >nul & echo launched", session=True, timeout=2000)
+    sid = sessionIdOf(text)
+    check("background process keeps session alive", sid and "launched" in text, text)
+    start = time.time()
+    text, isError = client.session(id=sid, kill=True)
+    check("kill ends session", f"[session {sid} killed]" in text and not isError and time.time() - start < 5, text)
+
+    # 会话输出超过环形缓冲：保留最新内容并标注丢弃字节数
+    text, _ = client.exec(command="for /l %i in (1,1,5000) do @echo line%i", session=True)
+    check("session overflow keeps newest output", "bytes dropped" in text and "line5000\n" in text and "ended, exit code: 0" in text, text[-120:])
+
+    # GBK 提示符（无换行、等待输入）的最后一个字不能被"不完整 UTF-8"逻辑扣住
+    text, _ = client.exec(command=f"{python} -c \"import sys; sys.stdout.buffer.write('选择版本：'.encode('gbk')); sys.stdout.flush(); input()\"", session=True)
+    sid = sessionIdOf(text)
+    check("GBK prompt delivered whole", sid and "选择版本：\n[session" in text, text)
+    client.session(id=sid, kill=True)
+
+    # 程序不读 stdin 时大量写入不能卡死服务器（非阻塞写，报告实际写入量）
+    text, _ = client.exec(command="ping -n 30 127.0.0.1 >nul", session=True, timeout=200)
+    sid = sessionIdOf(text)
+    start = time.time()
+    text, _ = client.session(id=sid, input="x" * 200000, wait=200)
+    check("stdin write never blocks", "input bytes accepted" in text and time.time() - start < 5, text[:120])
+    check("server responsive after full stdin", client.request("ping")["result"] == {})
+    client.session(id=sid, kill=True)
+
+    # 上限 8 个会话；槽位满时回收已结束但未被读取的会话
+    ids = []
+    for i in range(8):
+        count = 3 if i == 7 else 60
+        text, _ = client.exec(command=f"ping -n {count} 127.0.0.1 >nul", session=True, timeout=200)
+        ids.append(sessionIdOf(text))
+    text, isError = client.exec(command="echo nine", session=True, timeout=200)
+    check("session limit enforced", None not in ids and isError and "Too many sessions" in text, (ids, text))
+    time.sleep(3)
+    text, isError = client.exec(command="echo reaped", session=True)
+    check("ended unread session reaped when full", "reaped" in text and "ended, exit code: 0" in text, text)
+    for sid in ids[1:7]:
+        client.session(id=sid, kill=True)
+    check("unknown session id", client.session(id=99999)[1])
+    # ids[0] 与一个多行批处理会话故意不结束：服务器退出时应回收进程并删除会话的临时批处理
+    text, _ = client.exec(command="echo waiting\nset /p X=", session=True, timeout=1000)
+    leftoverBatch = os.path.join(tempfile.gettempdir(), f"NanoExecMcp-{client.proc.pid}-{sessionIdOf(text)}.cmd")
+    check("session batch exists while running", os.path.exists(leftoverBatch), (leftoverBatch, text))
+
     # EOF 前最后一条消息没有换行也要处理
     client.send(b'{"jsonrpc":"2.0","id":999,"method":"ping"}')
     client.proc.stdin.close()
     check("last message without newline", client.recv()["id"] == 999)
-    code = client.proc.wait(timeout=5)
+    code = client.proc.wait(timeout=10)
     check("clean exit on EOF", code == 0, code)
+    check("session batch deleted on exit", not os.path.exists(leftoverBatch), leftoverBatch)
     print(f"\nALL {len(PASSED)} CHECKS PASSED  ({os.path.getsize(EXE)} bytes)")
 
 

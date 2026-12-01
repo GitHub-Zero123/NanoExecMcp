@@ -14,7 +14,7 @@ python -I tests/smoke_test.py            # 默认测 build/x64-msvc-release/Nano
 
 - `x64-msvc-release` 是体积基准；`x64-msvc-debug` 带 PDB 便于调试，同样零 CRT。
 - `x64-clang-*` 预设保留与参考项目一致，本机未安装 clang-cl，未验证。
-- 每次改动后必须跑冒烟测试（52 项），并记录 Release 体积变化。
+- 每次改动后必须跑冒烟测试（78 项），并记录 Release 体积变化。
 
 ## 运行方式
 
@@ -29,12 +29,16 @@ python -I tests/smoke_test.py            # 默认测 build/x64-msvc-release/Nano
 - 工具名 `host_exec` 刻意避开 exec/run/shell 等常见名；工具描述与 `initialize.instructions` 就是提示词，改动要评估对模型行为的影响。提示词用英文（省体积、模型理解稳定）。
 - 上下文管理分工：tool 负责“AI 做不到或事后无法挽回”的部分（头 8 KB + 尾 16 KB、截断时完整输出落盘到 `%TEMP%`，全局 16 个 LRU 槽位、文件名不含进程号，磁盘占用有固定上限）；检索与审查通过提示词引导 AI 用 findstr / Select-String，不在 tool 里重造 grep 或分页参数。
 - `TAIL_BYTES` 必须是 2 的幂（环形缓冲用掩码取模，已加 static_assert）。
+- cmd 同一行内 `chcp` 对其后的内建命令无效（按行缓存代码页），所以 cmd 命令经环境变量 `NANO_EXEC_COMMAND` + 外层 `/v:on` 延迟展开交给内层 cmd 执行，保证 UTF-8 且只解析一次。
+- 交互会话（`host_exec session=true` + `host_session`）：读线程写单生产者环形缓冲，主线程按 `written`/`consumed` 取增量；读线程**不得分配内存**（请求级私有堆会在请求结束时销毁）。会话结束 = 输出管道所有写端关闭（含 GUI/后台子孙进程），服务器退出时由 KILL_ON_JOB_CLOSE 回收。
+- 本机 Antigravity 可能正以 MCP 方式运行 `build/x64-msvc-release/NanoExecMcp.exe`，此时链接会因文件被锁失败（LNK1104）：不要结束该进程，改为链接到临时目录测试。
 
 ## 零 CRT 硬约束（违反会链接失败或体积暴涨）
 
 - 不能用：STL、`new`/`delete`、异常、RTTI、浮点、带构造/析构的全局对象、函数内动态初始化的 static、大于 4 KB 的栈帧（会引入 `__chkstk`）。
 - `memset`/`memcpy` 由 `main.cpp` 顶部自行提供（`__stosb`/`__movsb`）。
-- 内存：`Buffer` 无析构；每条消息在一次性 `HeapCreate` 堆上处理，结束后 `HeapDestroy` 整体释放。常驻数据只有输入缓冲（进程默认堆）。
+- 内存：`Buffer` 无析构；每条消息在一次性 `HeapCreate` 堆上处理，结束后 `HeapDestroy` 整体释放。常驻数据（输入缓冲、会话表、会话环形缓冲）放进程默认堆。
+- 不要用大的静态数组：`/ALIGN:16 /FILEALIGN:16` 下 `.bss` 零字节会原样写进文件（会话表因此改为启动时堆分配，省约 600 字节）。
 - 少量 kernel32 函数改为直接读取 TEB/PEB/KUSER_SHARED_DATA 固定偏移以省导入（见 `TEB_*`/`PEB_*`/`PARAM_*` 常量）。仅适用于 x64。
 - 新增导入函数前先估算体积：每个导入约 40 字节。
 

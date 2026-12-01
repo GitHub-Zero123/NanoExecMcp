@@ -30,7 +30,8 @@ target_link_options(NanoExecMcp PRIVATE
     # LNK4108 只是提醒 /ALIGN 通常用于驱动，这里已实测可正常加载运行。
     $<$<CONFIG:Release>:/ALIGN:16 /FILEALIGN:16 /IGNORE:4108>
     # 64 字节的最小 DOS 头（仅 MZ 签名）替换默认 DOS stub，省掉 "This program cannot be run in DOS mode"。
-    $<$<CONFIG:Release>:/STUB:${CMAKE_CURRENT_SOURCE_DIR}/cmake/dos_stub.bin>
+    # LNK4060 提示该 stub 缺少 16 位 DOS 头字段，对 PE 加载无影响。
+    $<$<CONFIG:Release>:/STUB:${CMAKE_CURRENT_SOURCE_DIR}/cmake/dos_stub.bin /IGNORE:4060>
 )
 
 # 仅 MSVC link.exe 认识的体积开关：去掉 Rich 头与 POGO 调试目录。
